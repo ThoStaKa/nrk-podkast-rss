@@ -28,6 +28,10 @@ UA = "nrk-podkast-rss/1.0 (+https://github.com/%s)" % (
 )
 BYTES_PER_SEC = 24000  # 192 kbps CBR, verifisert mot faktiske Content-Length
 
+# Radioserier som ikke finnes i podkastkatalogen.
+RADIO_SERIES = ["nyhetsmorgen"]
+RADIO_KEEP = 30
+
 _calls = 0
 _calls_lock = threading.Lock()
 
@@ -220,7 +224,7 @@ def build_rss(meta: dict, episodes: list[tuple[str, dict]], feed_url: str) -> st
             f"<pubDate>{rfc2822(e.get('d') or '')}</pubDate>",
             f"<description>{sub}</description>",
             f"<itunes:summary>{sub}</itunes:summary>",
-            f'<enclosure url="{escape(url)}" type="audio/mpeg"'
+            f'<enclosure url="{escape(url)}" type="{e.get("m") or "audio/mpeg"}"'
             f' length="{secs * BYTES_PER_SEC}"/>',
             f"<itunes:duration>{hhmmss(secs)}</itunes:duration>",
             "<itunes:explicit>false</itunes:explicit>",
@@ -314,6 +318,45 @@ def sync(sid: str, full: bool) -> tuple[str, dict, bool]:
         for gone in set(eps) - live:
             del eps[gone]
     return sid, c, True
+
+
+# ---------------------------------------------------------------- radio
+
+def radio_feed(sid: str, base: str, feeds: Path) -> dict:
+    """Feed for en radioserie (HLS-lyd). Caches ikke, bygges på nytt hver gang."""
+    s = fetch(f"/radio/catalog/series/{sid}").get("series") or {}
+    imgs = s.get("squareImage") or s.get("image") or []
+    meta = {
+        "id": sid,
+        "title": (s.get("titles") or {}).get("title") or sid.capitalize(),
+        "subtitle": ((s.get("titles") or {}).get("subtitle") or "").strip(),
+        "category": "Nyheter",
+        "image": imgs[-1]["url"] if imgs else None,
+    }
+    page = fetch(f"/radio/catalog/series/{sid}/episodes"
+                 f"?page=1&pageSize={RADIO_KEEP}&sort=desc")
+    episodes = []
+    for e in page["_embedded"]["episodes"]:
+        eid = e.get("prfId") or e.get("episodeId")
+        if not eid:
+            continue
+        try:
+            m = fetch(f"/playback/manifest/program/{eid}")
+        except urllib.error.HTTPError:
+            continue
+        if m.get("playability") != "playable":
+            continue  # f.eks. sendinger som ikke har gått ennå
+        url = next((a["url"] for a in m["playable"]["assets"]
+                    if not a.get("encrypted")), None)
+        if url:
+            rec = trim({**e, "episodeId": eid})
+            rec.update(u=url, m="audio/mpegurl")
+            episodes.append((eid, rec))
+    if not episodes:
+        raise RuntimeError("ingen spillbare episoder")
+    feeds.joinpath(f"{sid}.xml").write_text(
+        build_rss(meta, episodes, f"{base}/f/{sid}.xml"), encoding="utf-8")
+    return {**meta, "episodes": len(episodes), "full": False}
 
 
 # ---------------------------------------------------------------- index
@@ -494,6 +537,12 @@ def main() -> int:
     week = datetime.now(timezone.utc).strftime("%G-W%V")
     if not hb.exists() or hb.read_text().strip() != week:
         hb.write_text(week + "\n")
+
+    for sid in RADIO_SERIES:
+        try:
+            rows.append(radio_feed(sid, base, feeds))
+        except Exception as e:
+            log(f"  ! {sid}: {e}")
 
     write_index(args.out, base, rows)
     args.out.joinpath("robots.txt").write_text(
